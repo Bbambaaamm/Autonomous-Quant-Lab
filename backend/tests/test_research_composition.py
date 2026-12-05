@@ -513,3 +513,28 @@ def test_composition_accepts_list_and_freezes_components(layer: ResearchLayer) -
     refs.append(liquidity_ref())
     assert len(composition.components) == 3
     assert composition.composition_id == Composition(tuple(composition.components)).composition_id
+
+
+def test_decide_unknown_key_then_clean_is_allowed(layer: ResearchLayer) -> None:
+    composition = compose_two(layer)
+    hyp = hypothesis(layer, composition)
+    first = layer.decide(hyp, evidence=dict(all_evidence(), surprise=True))
+    assert first.status == "REJECT"
+    assert any(r.code == "EVIDENCE_UNKNOWN" for r in first.reasons)
+
+    second = layer.decide(hyp, evidence=all_evidence())
+    assert second.status == "ACCEPT"
+    assert second.experiment_id != first.experiment_id
+    assert len(layer.experiments) == 2
+
+
+def test_decide_non_bool_then_clean_is_allowed(layer: ResearchLayer) -> None:
+    composition = compose_two(layer)
+    hyp = hypothesis(layer, composition)
+    first = layer.decide(hyp, evidence=dict(all_evidence(), pit_ok="false"))  # type: ignore[arg-type]
+    assert first.status == "REJECT"
+    assert any(r.code == "EVIDENCE_TYPE" for r in first.reasons)
+
+    second = layer.decide(hyp, evidence=all_evidence())
+    assert second.status == "ACCEPT"
+    assert second.experiment_id != first.experiment_id

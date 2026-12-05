@@ -227,6 +227,19 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _evidence_fingerprint(evidence: Mapping[str, object]) -> str:
+    """Identity includes every supplied value, not just recorded booleans.
+
+    Non-boolean values and unknown keys must not silently collapse into an
+    earlier experiment id, otherwise a rejected attempt could block a later
+    complete decision (duplicate-identity class).
+    """
+    items = sorted(
+        (key, json.dumps(value, sort_keys=True, default=str)) for key, value in evidence.items()
+    )
+    return _canonical_json({"items": items})
+
+
 @dataclass(frozen=True)
 class Composition:
     """Immutable, ordered composition of building blocks."""
@@ -618,7 +631,8 @@ class ResearchLayer:
             _canonical_json(
                 {
                     "lineage_digest": hypothesis.lineage_digest,
-                    "evidence": dict(sorted(recorded.items())),
+                    "evidence_fingerprint": _evidence_fingerprint(evidence),
+                    "recorded": dict(sorted(recorded.items())),
                 }
             )
         )
