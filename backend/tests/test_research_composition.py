@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -129,8 +129,17 @@ def test_compose_rejects_unknown_component(layer: ResearchLayer) -> None:
 
 def test_compose_rejects_unknown_param(layer: ResearchLayer) -> None:
     with pytest.raises(CompositionError) as exc:
-        layer.compose([ComponentRef("sma_signal", "1.0.0", "signal", {"fast_window": 5})])
-    assert exc.value.code == "MISSING_PARAM"
+        layer.compose(
+            [
+                ComponentRef(
+                    "sma_signal",
+                    "1.0.0",
+                    "signal",
+                    {"fast_window": 5, "slow_window": 20, "extra": 1},
+                )
+            ]
+        )
+    assert exc.value.code == "UNKNOWN_PARAM"
 
 
 def test_compose_rejects_missing_param(layer: ResearchLayer) -> None:
@@ -399,3 +408,108 @@ def test_layer_has_no_execution_authority() -> None:
     for forbidden in ("submit_order", "place_order", "send_order", "broker", "account"):
         assert not hasattr(layer, forbidden)
     assert not hasattr(layer, "execute")
+
+
+@pytest.mark.parametrize("bad_value", ["false", "0", "no", 1, None])
+def test_decide_rejects_non_bool_evidence(layer: ResearchLayer, bad_value: object) -> None:
+    composition = compose_two(layer)
+    evidence = all_evidence()
+    evidence["pit_ok"] = bad_value  # type: ignore[assignment]
+    result = layer.decide(hypothesis(layer, composition), evidence=evidence)
+    assert result.status == "REJECT"
+    assert any(r.code == "EVIDENCE_TYPE" for r in result.reasons)
+
+    accepted = layer.decide(hypothesis(layer, composition), evidence=all_evidence())
+    assert accepted.status == "ACCEPT"
+
+
+def test_reject_then_complete_is_allowed(layer: ResearchLayer) -> None:
+    composition = compose_two(layer)
+    incomplete = layer.decide(hypothesis(layer, composition), evidence={})
+    assert incomplete.status == "REJECT"
+    assert any(r.code == "EVIDENCE_MISSING" for r in incomplete.reasons)
+
+    complete = layer.decide(hypothesis(layer, composition), evidence=all_evidence())
+    assert complete.status == "ACCEPT"
+    assert complete.experiment_id != incomplete.experiment_id
+    assert len(layer.experiments) == 2
+
+
+def test_decide_records_evidence_for_audit(layer: ResearchLayer) -> None:
+    composition = compose_two(layer)
+    result = layer.decide(hypothesis(layer, composition), evidence=all_evidence())
+    record = layer.experiments.get(result.experiment_id)
+    assert record is not None
+    assert dict(record.evidence) == all_evidence()
+    assert record.lineage["evidence"] == all_evidence()
+
+
+def test_hypothesize_rejects_over_budget_components(
+    layer: ResearchLayer, composition: Composition
+) -> None:
+    layer.budget = ResearchBudget(max_components=2, max_parameter_runs=8, max_experiments=100)
+    with pytest.raises(CompositionError) as exc:
+        hypothesis(layer, composition, parameter_runs=8)
+    assert exc.value.code == "BUDGET_EXCEEDED"
+
+
+def test_decide_rejects_over_budget_components(
+    layer: ResearchLayer, composition: Composition
+) -> None:
+    layer.budget = ResearchBudget(max_components=2, max_parameter_runs=8, max_experiments=100)
+    over = Hypothesis(
+        composition=composition,
+        dataset_snapshot_id="snap-2026-01",
+        window_start=START,
+        window_end=END,
+        git_sha=GIT_SHA,
+        parameter_runs=8,
+    )
+    result = layer.decide(over, evidence=all_evidence())
+    assert result.status == "REJECT"
+    assert any(r.code == "BUDGET_EXCEEDED" for r in result.reasons)
+
+
+def test_param_choices_apply_to_all_kinds() -> None:
+    assert ParamSpec("int", choices=(10, 20, 30)).validate(20, "p") == 20
+    with pytest.raises(CompositionError) as exc:
+        ParamSpec("int", choices=(10, 20, 30)).validate(99, "p")
+    assert exc.value.code == "PARAM_CHOICE"
+
+    assert ParamSpec("float", choices=(1.5, 2.5)).validate(2.5, "p") == 2.5
+    with pytest.raises(CompositionError) as exc:
+        ParamSpec("float", choices=(1.5, 2.5)).validate(9.5, "p")
+    assert exc.value.code == "PARAM_CHOICE"
+
+    assert ParamSpec("bool", choices=(True, False)).validate(True, "p") is True
+    with pytest.raises(CompositionError) as exc:
+        ParamSpec("bool", choices=(True,)).validate(False, "p")
+    assert exc.value.code == "PARAM_CHOICE"
+
+
+def test_lineage_digest_ignores_equivalent_instant_representation(
+    layer: ResearchLayer, composition: Composition
+) -> None:
+    plus_two = timezone(timedelta(hours=2))
+    first = hypothesis(
+        layer,
+        composition,
+        window_start=datetime(2026, 1, 1, tzinfo=UTC),
+        window_end=datetime(2026, 1, 10, tzinfo=UTC),
+    )
+    second = hypothesis(
+        layer,
+        composition,
+        window_start=datetime(2026, 1, 1, 2, tzinfo=plus_two),
+        window_end=datetime(2026, 1, 10, 2, tzinfo=plus_two),
+    )
+    assert first.lineage_digest == second.lineage_digest
+
+
+def test_composition_accepts_list_and_freezes_components(layer: ResearchLayer) -> None:
+    refs = [signal_ref(), volatility_ref(), liquidity_ref()]
+    composition = Composition(refs)  # type: ignore[arg-type]
+    assert isinstance(composition.components, tuple)
+    refs.append(liquidity_ref())
+    assert len(composition.components) == 3
+    assert composition.composition_id == Composition(tuple(composition.components)).composition_id

@@ -16,7 +16,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal
@@ -69,26 +69,35 @@ class ParamSpec:
         if self.kind == "int":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise CompositionError("PARAM_TYPE", f"{path} must be an integer", path)
-            return value
-        if self.kind == "float":
+            resolved: object = value
+        elif self.kind == "float":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise CompositionError("PARAM_TYPE", f"{path} must be a number", path)
-            number = float(value)
-            if not math.isfinite(number):
+            resolved = float(value)
+            if not math.isfinite(float(resolved)):
                 raise CompositionError("PARAM_FINITE", f"{path} must be finite", path)
-            return number
-        if self.kind == "bool":
+        elif self.kind == "bool":
             if not isinstance(value, bool):
                 raise CompositionError("PARAM_TYPE", f"{path} must be a boolean", path)
-            return value
-        if self.kind == "str":
+            resolved = value
+        elif self.kind == "str":
             if not isinstance(value, str):
                 raise CompositionError("PARAM_TYPE", f"{path} must be a string", path)
-            if self.choices is not None and value not in self.choices:
-                allowed = ", ".join(map(str, self.choices))
-                raise CompositionError("PARAM_CHOICE", f"{path} must be one of: {allowed}", path)
-            return value
-        raise CompositionError("PARAM_SPEC", f"unsupported parameter kind: {self.kind}", path)
+            resolved = value
+        else:
+            raise CompositionError("PARAM_SPEC", f"unsupported parameter kind: {self.kind}", path)
+
+        if self.choices is not None:
+            if self.kind == "bool":
+                allowed = any(resolved is choice for choice in self.choices)
+            else:
+                allowed = resolved in self.choices
+            if not allowed:
+                choices_text = ", ".join(map(str, self.choices))
+                raise CompositionError(
+                    "PARAM_CHOICE", f"{path} must be one of: {choices_text}", path
+                )
+        return resolved
 
 
 @dataclass(frozen=True)
@@ -226,6 +235,7 @@ class Composition:
     policy_version: str = POLICY_VERSION
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "components", tuple(self.components))
         if not self.components:
             raise CompositionError(
                 "COMPOSITION_EMPTY", "a composition needs at least one component"
@@ -283,6 +293,8 @@ class Hypothesis:
             raise CompositionError("GIT_SHA", "git sha is required")
         self._ensure_utc(self.window_start, "window_start")
         self._ensure_utc(self.window_end, "window_end")
+        object.__setattr__(self, "window_start", self.window_start.astimezone(UTC))
+        object.__setattr__(self, "window_end", self.window_end.astimezone(UTC))
         if self.window_start >= self.window_end:
             raise CompositionError("WINDOW_INVALID", "window_start must be before window_end")
         if isinstance(self.parameter_runs, bool) or not isinstance(self.parameter_runs, int):
@@ -349,6 +361,10 @@ class ExperimentRecord:
     hypothesis: Hypothesis
     decision: Decision
     created_at: datetime
+    evidence: Mapping[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "evidence", MappingProxyType(dict(self.evidence)))
 
     @property
     def lineage(self) -> dict[str, object]:
@@ -360,6 +376,7 @@ class ExperimentRecord:
             "parameter_runs": self.hypothesis.parameter_runs,
             "status": self.decision.status,
             "reason_codes": [reason.code for reason in self.decision.reasons],
+            "evidence": dict(sorted(self.evidence.items())),
         }
 
 
@@ -530,6 +547,12 @@ class ResearchLayer:
         git_sha: str,
         parameter_runs: int,
     ) -> Hypothesis:
+        if len(composition.components) > self.budget.max_components:
+            raise CompositionError(
+                "BUDGET_EXCEEDED",
+                f"composition has {len(composition.components)} components, "
+                f"budget is {self.budget.max_components}",
+            )
         if parameter_runs > self.budget.max_parameter_runs:
             raise CompositionError(
                 "BUDGET_EXCEEDED",
@@ -551,9 +574,16 @@ class ResearchLayer:
         evidence: Mapping[str, bool],
         created_at: datetime | None = None,
     ) -> Decision:
-        """Evaluate evidence. Rejections are recorded as evidence, not dropped."""
+        """Attest caller-supplied evidence and record the decision.
+
+        This layer does not compute PIT, reproducibility, cost or OOS properties:
+        the booleans are caller attestations. ``ACCEPT`` therefore means all five
+        checks were supplied as booleans and are true -- not an independent
+        eligibility verdict.
+        """
 
         reasons: list[Reason] = []
+        recorded: dict[str, bool] = {}
         if hypothesis.parameter_runs > self.budget.max_parameter_runs:
             reasons.append(
                 Reason(
@@ -562,15 +592,36 @@ class ResearchLayer:
                     f"{self.budget.max_parameter_runs}",
                 )
             )
+        if len(hypothesis.composition.components) > self.budget.max_components:
+            reasons.append(
+                Reason(
+                    "BUDGET_EXCEEDED",
+                    f"composition has {len(hypothesis.composition.components)} components, "
+                    f"budget is {self.budget.max_components}",
+                )
+            )
         for check in EVIDENCE_CHECKS:
             if check not in evidence:
                 reasons.append(Reason("EVIDENCE_MISSING", f"required check not provided: {check}"))
-            elif not evidence[check]:
+                continue
+            value = evidence[check]
+            if not isinstance(value, bool):
+                reasons.append(Reason("EVIDENCE_TYPE", f"{check} must be a boolean"))
+                continue
+            recorded[check] = value
+            if not value:
                 reasons.append(Reason("EVIDENCE_FAILED", f"required check failed: {check}"))
         for check in sorted(set(evidence) - set(EVIDENCE_CHECKS)):
             reasons.append(Reason("EVIDENCE_UNKNOWN", f"unknown evidence check: {check}"))
 
-        experiment_id = _sha256(hypothesis.lineage_digest)
+        experiment_id = _sha256(
+            _canonical_json(
+                {
+                    "lineage_digest": hypothesis.lineage_digest,
+                    "evidence": dict(sorted(recorded.items())),
+                }
+            )
+        )
         decision = Decision(
             status="ACCEPT" if not reasons else "REJECT",
             reasons=tuple(reasons),
@@ -581,6 +632,7 @@ class ResearchLayer:
             hypothesis=hypothesis,
             decision=decision,
             created_at=created_at or datetime.now(UTC),
+            evidence=recorded,
         )
         try:
             self.experiments.register(record)
