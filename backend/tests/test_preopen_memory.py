@@ -4,6 +4,8 @@ import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from sqlalchemy import create_engine, event, func, inspect, select
@@ -11,7 +13,17 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import ORMExecuteState, Session
 
 from quantlab.automation import JobExecutor, PermanentJobError, PreOpenExecutionIntentRecord
-from quantlab.persistence import Base, DatasetSnapshotRecord
+from quantlab.market_data import CorporateAction, CorporateActionKind, causal_adjusted_close
+from quantlab.market_data_service import PersistentMarketDataService
+from quantlab.persistence import (
+    Base,
+    DatasetSnapshotRecord,
+    InstrumentRecord,
+    StrategyDeploymentRecord,
+)
+from quantlab.phase4 import PositionRecord
+from quantlab.phase6_runtime import Phase6PaperExecutionService
+from quantlab.phase7 import PaperMonitoringRunRecord
 
 OPEN = datetime(2026, 1, 2, 14, 30, tzinfo=UTC)
 DECISION = OPEN - timedelta(hours=1)
@@ -149,3 +161,137 @@ def test_preopen_snapshot_does_not_materialize_manifest_on_identity_lookup(engin
         assert header.start_at.date() == DECISION.date()
         assert session.get(DatasetSnapshotRecord, "s") is header
         assert "manifest_json" in inspect(header).unloaded
+
+
+def _executor(engine: Engine) -> JobExecutor:
+    reader = JobExecutor.__new__(JobExecutor)
+    reader.trading = SimpleNamespace(repository=SimpleNamespace(engine=engine))
+    reader.clock = lambda: OPEN
+    reader.provider_factory = lambda _: object()
+    reader.provider_metadata = None
+    return reader
+
+
+@pytest.mark.parametrize("clocks", [(OPEN,), (DECISION, OPEN)])
+def test_prepare_refuses_late_start_or_flush(engine: Engine, clocks: tuple[datetime, ...]) -> None:
+    reader = _executor(engine)
+    reader.clock = Mock(side_effect=clocks)
+    inserted = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe_insert(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT"):
+            inserted.append(statement)
+
+    with pytest.raises(PermanentJobError, match="PREOPEN_EXECUTION_INTENT_CREATED_TOO_LATE"):
+        reader._commit_preopen_rows([_row(0), _row(1)], OPEN)
+    assert len(inserted) == (2 if len(clocks) == 2 else 0)
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(PreOpenExecutionIntentRecord)) == 0
+
+
+def test_prepare_adjusts_once_per_instrument_preserving_order_and_cutoff() -> None:
+    history = {}
+    for key in ("a", "b"):
+        history[key] = tuple(
+            SimpleNamespace(
+                instrument_id=key,
+                timestamp=DECISION - timedelta(days=days),
+                session_date=(DECISION - timedelta(days=days)).date(),
+                close=Decimal(days * 10),
+            )
+            for days in (3, 2, 1)
+        )
+    split = CorporateActionKind.SPLIT
+    effective = DECISION - timedelta(days=2)
+    actions = (
+        CorporateAction("known", "a", split, effective, DECISION, Decimal(2)),
+        CorporateAction("future", "b", split, effective, OPEN, Decimal(2)),
+    )
+    with patch("quantlab.market_data.causal_adjusted_close", wraps=causal_adjusted_close) as adjust:
+        prices = JobExecutor._preopen_prices(history, actions, DECISION)
+    assert adjust.call_count == len(history)
+    assert prices == {"a": (15, 20, 10), "b": (30, 20, 10)}
+
+
+def test_open_keeps_intent_symbol_even_with_a_third_held_instrument(engine: Engine) -> None:
+    models = (StrategyDeploymentRecord, PaperMonitoringRunRecord, PositionRecord, InstrumentRecord)
+    Base.metadata.create_all(engine, tables=[model.__table__ for model in models])
+    with Session(engine) as session, session.begin():
+        session.add(
+            StrategyDeploymentRecord(
+                deployment_id="dep",
+                created_at=DECISION,
+                status="APPROVED",
+                strategy_name="test",
+                strategy_version="1",
+                parameters_json="{}",
+                universe_id="u",
+                paper_account_id="paper",
+                experiment_id="e",
+                snapshot_id="s",
+                currency="USD",
+                timeframe="1d",
+            )
+        )
+        session.add(
+            PaperMonitoringRunRecord(
+                monitoring_id="m",
+                deployment_id="dep",
+                paper_account_id="paper",
+                policy_id="p",
+                baseline_id="b",
+                starting_equity=Decimal(100),
+                started_at=DECISION,
+                state="ACTIVE",
+                state_reason="test",
+                state_changed_at=DECISION,
+                created_at=DECISION,
+            )
+        )
+        session.add(
+            PositionRecord(
+                account_id="paper",
+                instrument_id="asset-2",
+                quantity=Decimal(1),
+                average_cost=Decimal(1),
+                realized_pnl=Decimal(0),
+                updated_at=DECISION,
+            )
+        )
+        for i in range(3):
+            session.add(
+                InstrumentRecord(
+                    instrument_id=f"asset-{i}",
+                    symbol=f"T{i}",
+                    exchange="XNYS",
+                    calendar="XNYS",
+                    currency="USD",
+                    asset_type="EQUITY",
+                    active_from=DECISION,
+                    created_at=DECISION,
+                )
+            )
+        session.add_all([_row(1, quantity=2), _row(0)])
+    run = SimpleNamespace(occurrence_key=f"xnys:{OPEN.date()}", scheduled_for=OPEN)
+    with (
+        patch.object(
+            PersistentMarketDataService,
+            "ingest_open",
+            return_value=SimpleNamespace(status="SUCCEEDED"),
+        ) as ingest,
+        patch.object(Phase6PaperExecutionService, "run", side_effect=StopIteration) as execute,
+        pytest.raises(StopIteration),
+    ):
+        _executor(engine)._run_paper_deployment("paper", {"deployment_id": "dep"}, run)
+    assert {call.args[1].instrument_id for call in ingest.call_args_list} == {
+        "asset-0",
+        "asset-1",
+        "asset-2",
+    }
+    execute.assert_called_once()
+    intents = execute.call_args.kwargs["persisted_intents"]
+    assert [(item.id, item.symbol, item.quantity) for item in intents] == [
+        ("intent-0", "asset-0", 1),
+        ("intent-1", "asset-1", 2),
+    ]

@@ -80,3 +80,15 @@ Kontrolní měření na SQLite při zavřeném trhu použilo 128 záměrů po 4 
 z 35,244 na 1,298 MiB proti 57e9161. Měření nezahrnuje zápis, nativní paměť
 ani RSS kontejneru. Po nasazení je nutné zkontrolovat konkrétní typ úlohy,
 počet pokusů, stav fronty, RSS a přírůstek oom_kill podle #190.
+
+Pro každou cenovou řadu se kauzální ceny počítají jednou při původním časovém
+řezu. Při pomalé přípravě PAPER se čas znovu kontroluje před zápisem, před
+potvrzením transakce i před plánováním běhu. Překročení času při zápisu vrací
+celou dávku zpět. Pokud samotné potvrzení doběhne pozdě, příprava nesmí zařadit
+běh. Před opakováním je nutné ověřit již uložené záznamy. Při otevření se ID
+instrumentu bere z příslušného ověřeného záměru. Do kontrolního měření zahrňte
+i portfolio s třetím titulem drženým pouze pro ocenění.
+
+Provozní kontrola má sledovat velikost tabulky preopen_execution_intents včetně
+indexů a TOAST. Postupné čtení omezuje špičku RAM, ale délka uchování a objem
+evidence v PostgreSQL se tím nemění. Žádné záznamy se automaticky nemažou.

@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from threading import Event, Thread
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -44,6 +44,9 @@ from sqlalchemy.orm import Mapped, Session, load_only, mapped_column
 from quantlab.config import Settings
 from quantlab.persistence import Base, DatasetSnapshotRecord, _sqlite_fk
 from quantlab.phase4 import ReconciliationService, TradingCycleRecord, TradingCycleService
+
+if TYPE_CHECKING:
+    from quantlab.market_data import CorporateAction, Observation
 
 
 class JobType(StrEnum):
@@ -1035,6 +1038,35 @@ class JobExecutor:
             intent_ids.append(row.intent_id)
         return tuple(intent_ids)
 
+    def _require_preopen(self, execution_open: datetime) -> None:
+        if utc(self.clock()) >= execution_open:
+            raise PermanentJobError("PREOPEN_EXECUTION_INTENT_CREATED_TOO_LATE")
+
+    def _commit_preopen_rows(
+        self, rows: Iterable[PreOpenExecutionIntentRecord], execution_open: datetime
+    ) -> tuple[str, ...]:
+        # The causal cutoff predates provider I/O and is not a wall-clock deadline check.
+        with Session(self.trading.repository.engine) as session, session.begin():
+            self._require_preopen(execution_open)
+            ids = self._write_preopen_rows(session, rows)
+            # A slow flush must roll back the entire batch before it can be scheduled.
+            self._require_preopen(execution_open)
+            return ids
+
+    @staticmethod
+    def _preopen_prices(
+        history: dict[str, tuple[Observation, ...]],
+        actions: tuple[CorporateAction, ...],
+        cutoff: datetime,
+    ) -> dict[str, tuple[Decimal, ...]]:
+        from quantlab.market_data import causal_adjusted_close
+
+        prices: dict[str, tuple[Decimal, ...]] = {}
+        for instrument, values in history.items():
+            adjusted = causal_adjusted_close(values, actions, cutoff)
+            prices[instrument] = tuple(adjusted[item.session_date] for item in values)
+        return prices
+
     @classmethod
     def _verified_preopen_rows(
         cls,
@@ -1095,7 +1127,7 @@ class JobExecutor:
         created_at: datetime,
     ) -> tuple[str, ...]:
         """Vytvoří side/quantity výhradně z causal adjusted signal close."""
-        from quantlab.market_data import CorporateAction, CorporateActionKind, causal_adjusted_close
+        from quantlab.market_data import CorporateAction, CorporateActionKind
         from quantlab.market_data_service import _database_utc
         from quantlab.multi_asset import STRATEGY_REGISTRY, StrategyContext
         from quantlab.persistence import CorporateActionRecord, ExperimentRecord
@@ -1165,13 +1197,7 @@ class JobExecutor:
             )
             for item in actions
         )
-        prices = {
-            instrument: tuple(
-                causal_adjusted_close(values, domain_actions, created_at)[item.session_date]
-                for item in values
-            )
-            for instrument, values in history.items()
-        }
+        prices = self._preopen_prices(history, domain_actions, created_at)
         target = strategy.generate_targets(
             StrategyContext(
                 created_at,
@@ -1261,8 +1287,7 @@ class JobExecutor:
                 row.integrity_hash = self._intent_hash(row)
                 yield row
 
-        with Session(self.trading.repository.engine) as session, session.begin():
-            return self._write_preopen_rows(session, intents())
+        return self._commit_preopen_rows(intents(), execution_open)
 
     def __call__(self, job: ScheduledJob, run: JobRun) -> dict[str, str | None]:
         snapshot = json.loads(run.config_snapshot_json)
@@ -1652,6 +1677,9 @@ class JobExecutor:
                 execution_open=execution_open,
                 created_at=now,
             )
+            # A commit itself can cross the deadline. Never queue a late batch.
+            if intent_ids:
+                self._require_preopen(execution_open)
             run_id = (
                 self.repository.materialize_execution_session(
                     deployment_id=deployment_id,
@@ -1896,7 +1924,7 @@ class JobExecutor:
                 }
             persisted_intents = tuple(
                 OrderIntent(
-                    instrument.instrument_id,
+                    row.instrument_id,
                     Side(row.side),
                     row.quantity,
                     utc(row.decision_time),
