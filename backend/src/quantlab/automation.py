@@ -7,7 +7,9 @@ import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
@@ -37,10 +39,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, load_only, mapped_column
 
 from quantlab.config import Settings
-from quantlab.persistence import Base, _sqlite_fk
+from quantlab.persistence import Base, DatasetSnapshotRecord, _sqlite_fk
 from quantlab.phase4 import ReconciliationService, TradingCycleRecord, TradingCycleService
 
 
@@ -256,6 +258,16 @@ class PreOpenExecutionIntentRecord(Base):
     signal_observation_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_json: Mapped[str] = mapped_column(Text, nullable=False)
     integrity_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedPreOpenFields:
+    instrument_id: str
+    side: str
+    quantity: Decimal
+    decision_time: datetime
+    intent_id: str
+    order_type: str
 
 
 def utc(value: datetime) -> datetime:
@@ -986,6 +998,89 @@ class JobExecutor:
         canonical = json.dumps(cls._intent_content(row), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
+    @staticmethod
+    def _snapshot_header(session: Session, snapshot_id: str) -> DatasetSnapshotRecord | None:
+        return session.get(
+            DatasetSnapshotRecord,
+            snapshot_id,
+            options=[
+                load_only(
+                    DatasetSnapshotRecord.snapshot_id,
+                    DatasetSnapshotRecord.start_at,
+                    DatasetSnapshotRecord.status,
+                    raiseload=True,
+                )
+            ],
+        )
+
+    @classmethod
+    def _write_preopen_rows(
+        cls, session: Session, rows: Iterable[PreOpenExecutionIntentRecord]
+    ) -> tuple[str, ...]:
+        """Flush one evidence-bearing intent at a time in the caller's transaction."""
+        intent_ids: list[str] = []
+        for row in rows:
+            existing = session.get(PreOpenExecutionIntentRecord, row.intent_id)
+            if existing is not None:
+                if (
+                    existing.integrity_hash != row.integrity_hash
+                    or cls._intent_hash(existing) != existing.integrity_hash
+                ):
+                    raise PermanentJobError("PREOPEN_EXECUTION_INTENT_CONFLICT")
+                session.expunge(existing)
+            else:
+                session.add(row)
+                session.flush()
+                session.expunge(row)
+            intent_ids.append(row.intent_id)
+        return tuple(intent_ids)
+
+    @classmethod
+    def _verified_preopen_rows(
+        cls,
+        session: Session,
+        deployment_id: str,
+        account_id: str,
+        execution_session: date,
+        execution_open: datetime,
+    ) -> list[_VerifiedPreOpenFields] | None:
+        """Verify all evidence before execution, retaining only compact order fields."""
+        query = (
+            select(PreOpenExecutionIntentRecord)
+            .where(
+                PreOpenExecutionIntentRecord.deployment_id == deployment_id,
+                PreOpenExecutionIntentRecord.execution_session == execution_session,
+            )
+            .execution_options(yield_per=1)
+        )
+        verified: list[_VerifiedPreOpenFields] = []
+        with closing(session.scalars(query)) as rows:
+            for row in rows:
+                if (
+                    row.account_id != account_id
+                    or row.strategy_id != f"phase6:{deployment_id}"
+                    or utc(row.intended_execution_open) != execution_open
+                    or utc(row.created_at) >= execution_open
+                    or utc(row.decision_time) >= execution_open
+                    or utc(row.sizing_reference_known_at) > utc(row.decision_time)
+                    or row.quantity <= 0
+                    or row.side not in {"BUY", "SELL"}
+                    or cls._intent_hash(row) != row.integrity_hash
+                ):
+                    return None
+                verified.append(
+                    _VerifiedPreOpenFields(
+                        row.instrument_id,
+                        row.side,
+                        row.quantity,
+                        row.decision_time,
+                        row.intent_id,
+                        row.order_type,
+                    )
+                )
+                session.expunge(row)
+        return verified
+
     def _persist_preopen_intents(
         self,
         *,
@@ -1013,7 +1108,15 @@ class JobExecutor:
             experiment = session.get(ExperimentRecord, deployment.experiment_id)
             if experiment is None:
                 raise PermanentJobError("Deployment experiment neexistuje")
+            # Keep a strong reference in this session while validate_experiment
+            # reads the same snapshot by identity. Its manifest can be very large.
+            header = (
+                self._snapshot_header(session, experiment.snapshot_id)
+                if experiment.snapshot_id
+                else None
+            )
             _, _, selected = DeploymentService.validate_experiment(session, experiment)
+            del header
             strategy_type = STRATEGY_REGISTRY.get(deployment.strategy_name)
             if strategy_type is None:
                 raise PermanentJobError("Deployment strategy není allowlisted")
@@ -1079,8 +1182,8 @@ class JobExecutor:
         )
         weights = {instrument: Decimal("0") for instrument in positions}
         weights.update(dict(target.weights))
-        strategy_observation_ids = sorted(
-            item.observation_id for values in history.values() for item in values
+        observation_ids_json = json.dumps(
+            sorted(item.observation_id for values in history.values() for item in values)
         )
         reference_known_at = max(
             utc(item.observed_at) for values in history.values() for item in values
@@ -1104,70 +1207,62 @@ class JobExecutor:
                 split_ratios[action.instrument_id] = (
                     split_ratios.get(action.instrument_id, Decimal(1)) * ratio
                 )
-        rows: list[PreOpenExecutionIntentRecord] = []
-        strategy_id = f"phase6:{deployment.deployment_id}"
-        for instrument, weight in sorted(weights.items()):
-            signal_reference = prices.get(instrument, ())[-1]
-            split_ratio = split_ratios.get(instrument, Decimal(1))
-            if split_ratio != 1 and pending.get(instrument, Decimal(0)) != 0:
-                raise PermanentJobError("PREOPEN_EXECUTION_INTENT_SPLIT_WITH_PENDING_ORDER")
-            execution_unit_reference, delta = preopen_execution_delta(
-                marked_equity=marked_equity,
-                weight=weight,
-                signal_reference=signal_reference,
-                split_ratio=split_ratio,
-                position=positions.get(instrument, Decimal(0)),
-                pending=pending.get(instrument, Decimal(0)),
-            )
-            if delta == 0:
-                continue
-            logical = f"{deployment.deployment_id}|{execution_session.isoformat()}|{instrument}"
-            intent_id = hashlib.sha256(logical.encode()).hexdigest()
-            row = PreOpenExecutionIntentRecord(
-                intent_id=intent_id,
-                deployment_id=deployment.deployment_id,
-                account_id=account.id,
-                strategy_id=strategy_id,
-                instrument_id=instrument,
-                side="BUY" if delta > 0 else "SELL",
-                quantity=abs(delta),
-                order_type="MARKET",
-                execution_session=execution_session,
-                intended_execution_open=execution_open,
-                decision_time=created_at,
-                created_at=created_at,
-                sizing_reference_price=execution_unit_reference,
-                sizing_reference_known_at=reference_known_at,
-                snapshot_id=snapshot.snapshot_id,
-                universe_id=deployment.universe_id,
-                signal_observation_ids_json=json.dumps(strategy_observation_ids),
-                evidence_json=json.dumps(
-                    {
-                        "method": "equity_weight_over_causal_adjusted_close",
-                        "target_weight": str(weight),
-                        "marked_equity": str(marked_equity),
-                        "signal_time": signal_close.isoformat(),
-                        "signal_reference_price": str(signal_reference),
-                        "execution_unit_split_ratio": str(split_ratio),
-                    },
-                    sort_keys=True,
-                ),
-                integrity_hash="",
-            )
-            row.integrity_hash = self._intent_hash(row)
-            rows.append(row)
-        with Session(self.trading.repository.engine) as session, session.begin():
-            for row in rows:
-                existing = session.get(PreOpenExecutionIntentRecord, row.intent_id)
-                if existing is not None:
-                    if (
-                        existing.integrity_hash != row.integrity_hash
-                        or self._intent_hash(existing) != existing.integrity_hash
-                    ):
-                        raise PermanentJobError("PREOPEN_EXECUTION_INTENT_CONFLICT")
+
+        def intents() -> Iterator[PreOpenExecutionIntentRecord]:
+            strategy_id = f"phase6:{deployment.deployment_id}"
+            for instrument, weight in sorted(weights.items()):
+                signal_reference = prices.get(instrument, ())[-1]
+                split_ratio = split_ratios.get(instrument, Decimal(1))
+                if split_ratio != 1 and pending.get(instrument, Decimal(0)) != 0:
+                    raise PermanentJobError("PREOPEN_EXECUTION_INTENT_SPLIT_WITH_PENDING_ORDER")
+                execution_unit_reference, delta = preopen_execution_delta(
+                    marked_equity=marked_equity,
+                    weight=weight,
+                    signal_reference=signal_reference,
+                    split_ratio=split_ratio,
+                    position=positions.get(instrument, Decimal(0)),
+                    pending=pending.get(instrument, Decimal(0)),
+                )
+                if delta == 0:
                     continue
-                session.add(row)
-        return tuple(row.intent_id for row in rows)
+                logical = f"{deployment.deployment_id}|{execution_session.isoformat()}|{instrument}"
+                intent_id = hashlib.sha256(logical.encode()).hexdigest()
+                row = PreOpenExecutionIntentRecord(
+                    intent_id=intent_id,
+                    deployment_id=deployment.deployment_id,
+                    account_id=account.id,
+                    strategy_id=strategy_id,
+                    instrument_id=instrument,
+                    side="BUY" if delta > 0 else "SELL",
+                    quantity=abs(delta),
+                    order_type="MARKET",
+                    execution_session=execution_session,
+                    intended_execution_open=execution_open,
+                    decision_time=created_at,
+                    created_at=created_at,
+                    sizing_reference_price=execution_unit_reference,
+                    sizing_reference_known_at=reference_known_at,
+                    snapshot_id=snapshot.snapshot_id,
+                    universe_id=deployment.universe_id,
+                    signal_observation_ids_json=observation_ids_json,
+                    evidence_json=json.dumps(
+                        {
+                            "method": "equity_weight_over_causal_adjusted_close",
+                            "target_weight": str(weight),
+                            "marked_equity": str(marked_equity),
+                            "signal_time": signal_close.isoformat(),
+                            "signal_reference_price": str(signal_reference),
+                            "execution_unit_split_ratio": str(split_ratio),
+                        },
+                        sort_keys=True,
+                    ),
+                    integrity_hash="",
+                )
+                row.integrity_hash = self._intent_hash(row)
+                yield row
+
+        with Session(self.trading.repository.engine) as session, session.begin():
+            return self._write_preopen_rows(session, intents())
 
     def __call__(self, job: ScheduledJob, run: JobRun) -> dict[str, str | None]:
         snapshot = json.loads(run.config_snapshot_json)
@@ -1339,7 +1434,6 @@ class JobExecutor:
         )
         from quantlab.market_data_service import PersistentMarketDataService
         from quantlab.persistence import (
-            DatasetSnapshotRecord,
             InstrumentRecord,
             MarketDataIngestionRecord,
             MarketObservationRecord,
@@ -1369,7 +1463,7 @@ class JobExecutor:
                 raise PermanentJobError("Orchestrace vyžaduje APPROVED deployment")
             if deployment.paper_account_id != account_id:
                 raise PermanentJobError("Orchestration account neodpovídá deployment lineage")
-            snapshot = session.get(DatasetSnapshotRecord, deployment.snapshot_id)
+            snapshot = self._snapshot_header(session, deployment.snapshot_id)
             if snapshot is None:
                 raise PermanentJobError("Deployment snapshot neexistuje")
             monitoring = session.scalar(
@@ -1386,9 +1480,9 @@ class JobExecutor:
                     "outcome": "BLOCKED_BY_LIFECYCLE",
                     "no_action_reason": "MONITORING_NOT_ACTIVE",
                 }
-            memberships = tuple(
+            eligible_ids = set(
                 session.scalars(
-                    select(UniverseMembershipRecord).where(
+                    select(UniverseMembershipRecord.instrument_id).where(
                         UniverseMembershipRecord.universe_id == deployment.universe_id,
                         UniverseMembershipRecord.known_at <= signal_close,
                         UniverseMembershipRecord.valid_from <= signal_close,
@@ -1399,16 +1493,14 @@ class JobExecutor:
                     )
                 )
             )
-            eligible_ids = {item.instrument_id for item in memberships}
-            held_ids = {
-                item.instrument_id
-                for item in session.scalars(
-                    select(PositionRecord).where(
+            held_ids = set(
+                session.scalars(
+                    select(PositionRecord.instrument_id).where(
                         PositionRecord.account_id == account_id,
                         PositionRecord.quantity > 0,
                     )
                 )
-            }
+            )
             instrument_ids = tuple(sorted(eligible_ids | held_ids))
             rows = (
                 tuple(
@@ -1686,14 +1778,18 @@ class JobExecutor:
                 raise PermanentJobError(PREOPEN_EXECUTION_INTENT_INVALID) from exc
             execution_open = XNYSCalendar().session_open(execution_session)
             with sessions() as session:
-                rows = tuple(
-                    session.scalars(
-                        select(PreOpenExecutionIntentRecord).where(
-                            PreOpenExecutionIntentRecord.deployment_id == deployment_id,
-                            PreOpenExecutionIntentRecord.execution_session == execution_session,
-                        )
-                    )
+                rows = self._verified_preopen_rows(
+                    session, deployment_id, account_id, execution_session, execution_open
                 )
+            if rows is None:
+                return {
+                    "deployment_id": deployment_id,
+                    "monitoring_id": monitoring.monitoring_id,
+                    "trading_cycle_id": None,
+                    "reconciliation_id": None,
+                    "outcome": "NO_ACTION",
+                    "no_action_reason": PREOPEN_EXECUTION_INTENT_INVALID,
+                }
             if not rows:
                 return {
                     "deployment_id": deployment_id,
@@ -1702,27 +1798,6 @@ class JobExecutor:
                     "reconciliation_id": None,
                     "outcome": "NO_ACTION",
                     "no_action_reason": PREOPEN_EXECUTION_INTENT_BLOCK,
-                }
-            invalid = any(
-                row.account_id != account_id
-                or row.strategy_id != f"phase6:{deployment_id}"
-                or utc(row.intended_execution_open) != execution_open
-                or utc(row.created_at) >= execution_open
-                or utc(row.decision_time) >= execution_open
-                or utc(row.sizing_reference_known_at) > utc(row.decision_time)
-                or row.quantity <= 0
-                or row.side not in {"BUY", "SELL"}
-                or self._intent_hash(row) != row.integrity_hash
-                for row in rows
-            )
-            if invalid:
-                return {
-                    "deployment_id": deployment_id,
-                    "monitoring_id": monitoring.monitoring_id,
-                    "trading_cycle_id": None,
-                    "reconciliation_id": None,
-                    "outcome": "NO_ACTION",
-                    "no_action_reason": PREOPEN_EXECUTION_INTENT_INVALID,
                 }
             calendar = XNYSCalendar()
             if not calendar.is_executable_open_time(execution_session, execution_now):
@@ -1971,10 +2046,21 @@ class WorkerService:
             )
             if session.bind and session.bind.dialect.name == "postgresql":
                 query = query.with_for_update(skip_locked=True)
-            run = session.scalar(query)
-            if run is None:
-                return None
-            if run.status in {RunStatus.CLAIMED, RunStatus.RUNNING} and run.attempt_count > 0:
+            # SIGKILL bypasses fail(). Reclaim must enforce the same attempt
+            # budget. Bound each poll even if many stale runs accumulated.
+            for _ in range(8):
+                run = session.scalar(query)
+                if run is None:
+                    return None
+                if run.status not in {RunStatus.CLAIMED, RunStatus.RUNNING}:
+                    # Includes a separately authorized manual retry.
+                    break
+                limit = session.scalar(
+                    select(ScheduledJob.max_attempts).where(ScheduledJob.id == run.scheduled_job_id)
+                )
+                if limit is None:
+                    raise RuntimeError("Automation job nebyl nalezen")
+                exhausted = run.attempt_count >= limit
                 superseded = session.scalar(
                     select(JobAttempt).where(
                         JobAttempt.job_run_id == run.id,
@@ -1986,8 +2072,28 @@ class WorkerService:
                     superseded.status = AttemptStatus.LEASE_LOST
                     superseded.finished_at = now
                     superseded.error_type = "LEASE_LOST"
-                    superseded.error_message = "Lease expiroval a run převzal jiný worker"
-                    superseded.retryable = True
+                    superseded.error_message = (
+                        "Lease expiroval a limit pokusů je vyčerpán"
+                        if exhausted
+                        else "Lease expiroval a run převzal jiný worker"
+                    )
+                    superseded.retryable = not exhausted
+                if not exhausted:
+                    break
+                # Preserve the original attempt and any durable side effects.
+                # A stale owner may neither publish success nor renew this lease.
+                run.status = RunStatus.DEAD_LETTER
+                run.finished_at = now
+                run.failure_reason = "LEASE_LOST_ATTEMPT_LIMIT: outcome unknown, reconcile first"
+                run.next_attempt_at = None
+                run.lease_owner = None
+                run.lease_expires_at = None
+                run.fencing_token += 1
+                session.commit()
+                if self.stop_event.is_set():
+                    return None
+            else:
+                return None
             run.fencing_token += 1
             run.lease_owner = self.worker_id
             run.lease_acquired_at = now

@@ -657,3 +657,48 @@ def test_manual_run_is_immediately_claimable_but_scheduled_run_waits(
     with Session(repository.engine) as session:
         stored = session.get(JobRun, scheduled_runs[0])
         assert stored is not None and stored.scheduled_job_id == scheduled_job.id
+
+
+@pytest.mark.parametrize("status", [RunStatus.RUNNING, RunStatus.CLAIMED])
+def test_crash_at_attempt_limit_fences_job_and_admits_next(
+    tmp_path: Path, status: RunStatus
+) -> None:
+    repository, settings = setup(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    job = repository.create_job(
+        job_type=JobType.RUN_RECONCILIATION,
+        account_id="paper-main",
+        schedule_type=ScheduleType.INTERVAL,
+        interval_seconds=60,
+        next_run_at=now,
+        max_attempts=1,
+    )
+    queue = SchedulerService(repository)
+    first = queue.run_now(job.id, "first", now)
+    crashed = WorkerService(repository, settings, worker_id="crashed")
+    assert crashed.claim(now) == (first, 1)
+    with Session(repository.engine) as session:
+        run = session.get(JobRun, first)
+        assert run is not None
+        run.status = status
+        session.commit()
+    second = queue.run_now(job.id, "second", now + timedelta(seconds=1))
+    replacement = WorkerService(repository, settings, worker_id="replacement")
+    expired = now + timedelta(seconds=settings.worker_lease_timeout)
+    assert replacement.claim(expired) == (second, 1)
+    assert crashed.heartbeat(first, 1, expired) is False
+    with pytest.raises(LeaseLost):
+        crashed.finish(first, 1, {"outcome": "STALE"}, expired)
+    assert replacement.claim(expired) is None
+    with Session(repository.engine) as session:
+        run = session.get(JobRun, first)
+        assert run is not None and run.status == RunStatus.DEAD_LETTER
+        assert run.attempt_count == 1 and run.fencing_token > 1
+        assert run.lease_owner is None and run.lease_expires_at is None
+        assert "LEASE_LOST_ATTEMPT_LIMIT" in (run.failure_reason or "")
+        old = session.scalars(select(JobAttempt).where(JobAttempt.job_run_id == first)).one()
+        assert old.status == "LEASE_LOST" and old.retryable is False
+        assert old.finished_at is not None
+    replacement.retry(first, expired)
+    assert replacement.claim(expired) == (first, 3)
+    assert replacement.claim(expired + timedelta(seconds=settings.worker_lease_timeout)) is None
