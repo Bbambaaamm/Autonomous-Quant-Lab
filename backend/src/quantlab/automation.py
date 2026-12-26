@@ -2015,8 +2015,8 @@ class WorkerService:
     def claim(self, now: datetime | None = None) -> tuple[str, int] | None:
         if not self.settings.automation_enabled or self.stop_event.is_set():
             return None
+        live_clock = now is None
         now = utc(now or datetime.now(UTC))
-        expires = now + timedelta(seconds=self.settings.worker_lease_timeout)
         with Session(self.repository.engine) as session:
             query = (
                 select(JobRun)
@@ -2094,6 +2094,11 @@ class WorkerService:
                     return None
             else:
                 return None
+            # Selection uses one cutoff. Time spent committing earlier dead
+            # letters must not consume the next owner's lease.
+            if live_clock:
+                now = datetime.now(UTC)
+            expires = now + timedelta(seconds=self.settings.worker_lease_timeout)
             run.fencing_token += 1
             run.lease_owner = self.worker_id
             run.lease_acquired_at = now
@@ -2112,8 +2117,9 @@ class WorkerService:
                     correlation_id=run.correlation_id,
                 )
             )
+            claim = run.id, run.fencing_token
             session.commit()
-            return run.id, run.fencing_token
+            return claim
 
     def next_xnys_dispatch_delay(self, now: datetime | None = None) -> float | None:
         """Vrátí přesné čekání k nejbližší připravené XNYS occurrence."""

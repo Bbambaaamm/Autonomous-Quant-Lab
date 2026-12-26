@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import func, select
@@ -702,3 +703,31 @@ def test_crash_at_attempt_limit_fences_job_and_admits_next(
     replacement.retry(first, expired)
     assert replacement.claim(expired) == (first, 3)
     assert replacement.claim(expired + timedelta(seconds=settings.worker_lease_timeout)) is None
+
+
+def test_slow_dead_letter_does_not_consume_next_lease(tmp_path: Path) -> None:
+    repository, settings = setup(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    job = repository.create_job(
+        job_type=JobType.RUN_RECONCILIATION,
+        account_id="paper-main",
+        schedule_type=ScheduleType.INTERVAL,
+        interval_seconds=60,
+        next_run_at=now,
+        max_attempts=1,
+    )
+    queue = SchedulerService(repository)
+    first = queue.run_now(job.id, "first", now)
+    worker = WorkerService(repository, settings, worker_id="worker")
+    assert worker.claim(now) == (first, 1)
+    second = queue.run_now(job.id, "second", now + timedelta(seconds=1))
+    lease = timedelta(seconds=settings.worker_lease_timeout)
+    after_commit = now + lease * 3
+    with patch("quantlab.automation.datetime") as clock:
+        clock.now.side_effect = [now + lease, after_commit]
+        assert worker.claim() == (second, 1)
+    with Session(repository.engine) as session:
+        run = session.get(JobRun, second)
+        assert run is not None and run.lease_expires_at is not None
+        assert run.lease_expires_at.replace(tzinfo=UTC) == after_commit + lease
+    assert worker.heartbeat(second, 1, after_commit)
