@@ -2037,6 +2037,10 @@ class WorkerService:
                     .values(lease_expires_at=expires)
                 )
                 renewed = isinstance(result, CursorResult) and result.rowcount == 1
+                if not renewed:
+                    # A displaced owner cannot advertise another attempt as active.
+                    session.rollback()
+                    return False
             session.commit()
             return renewed
 
@@ -2284,9 +2288,18 @@ class WorkerService:
                         heartbeat_failed.set()
                         return
 
+            # Loading the run and job may have outlived the original claim.
+            # Renew only this live token before permitting any executor effects.
+            dispatch_at = utc(now or datetime.now(UTC))
+            if not self.heartbeat(run_id, token, dispatch_at):
+                raise LeaseLost("Worker před spuštěním ztratil oprávnění k běhu")
             heartbeat_thread = Thread(target=renew, daemon=True)
             heartbeat_thread.start()
             try:
+                if now is None and datetime.now(UTC) >= dispatch_at + timedelta(
+                    seconds=self.settings.worker_lease_timeout
+                ):
+                    raise LeaseLost("Lease vypršel během přípravy spuštění")
                 result = self.executor(job, run)
             finally:
                 heartbeat_stop.set()

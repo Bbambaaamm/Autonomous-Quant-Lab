@@ -69,6 +69,12 @@ ověřte účinky v databázi. Automatický převod na úspěch ani nový pokus 
 Při jednom výběru worker odbaví nejvýše osm vyčerpaných běhů. Zdravou práci
 může převzít při témže výběru. Limity CPU, paměti a recyklace se nemění.
 
+Po načtení úlohy worker před spuštěním znovu ověří v databázi vlastníka,
+fencing token, stav RUNNING a platnost lease. Neúspěšná obnova nezapíše ani
+informaci o aktivním běhu. Pokud příprava spuštění překročí platnost obnoveného
+oprávnění, původní worker úlohu nespustí. Při ztrátě spojení během už spuštěné
+práce je nadále nutné ověřit případné účinky před ručním opakováním.
+
 Příprava PAPER používá ze snapshotu jen potřebné sloupce. Shodné identifikátory
 pozorování serializuje jednou. Záměry ukládá průběžně v jediné transakci, při
 konfliktu se vrací celá dávka. Kontrola při čtení načítá důkazy po jednom a do

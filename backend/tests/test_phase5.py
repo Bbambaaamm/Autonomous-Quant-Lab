@@ -731,3 +731,69 @@ def test_slow_dead_letter_does_not_consume_next_lease(tmp_path: Path) -> None:
         assert run is not None and run.lease_expires_at is not None
         assert run.lease_expires_at.replace(tzinfo=UTC) == after_commit + lease
     assert worker.heartbeat(second, 1, after_commit)
+
+
+@pytest.mark.parametrize("takeover", ["expired", "dead-letter", "replacement", "same-owner"])
+def test_stale_claim_never_starts_executor(tmp_path: Path, takeover: str) -> None:
+    repository, settings = setup(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    job = repository.create_job(
+        job_type=JobType.RUN_RECONCILIATION,
+        account_id="paper-main",
+        schedule_type=ScheduleType.INTERVAL,
+        interval_seconds=60,
+        next_run_at=now,
+        max_attempts=1 if takeover == "dead-letter" else 2,
+    )
+    run_id = SchedulerService(repository).run_now(job.id, "delayed-dispatch", now)
+    invoked: list[int] = []
+
+    def execute(_job: ScheduledJob, run: JobRun) -> dict[str, str | None]:
+        invoked.append(run.fencing_token)
+        return {}
+
+    worker = WorkerService(repository, settings, executor=execute, worker_id="original")
+    assert worker.claim(now) == (run_id, 1)
+    expired = now + timedelta(seconds=settings.worker_lease_timeout)
+    if takeover != "expired":
+        owner = worker.worker_id if takeover == "same-owner" else "peer"
+        peer = WorkerService(repository, settings, worker_id=owner)
+        claim = peer.claim(expired)
+        assert claim == (None if takeover == "dead-letter" else (run_id, 2))
+
+    # Resume the original worker between its committed claim and dispatch.
+    with patch.object(worker, "claim", return_value=(run_id, 1)), pytest.raises(LeaseLost):
+        worker.execute_one(expired)
+    assert not invoked
+    with Session(repository.engine) as session:
+        row = session.get(JobRun, run_id)
+        assert row is not None
+        assert row.status == (
+            RunStatus.DEAD_LETTER if takeover == "dead-letter" else RunStatus.RUNNING
+        )
+        assert row.fencing_token == (1 if takeover == "expired" else 2)
+        assert session.get(WorkerHeartbeat, worker.worker_id) is None
+
+
+def test_dispatch_rejects_lease_that_expires_during_startup(tmp_path: Path) -> None:
+    repository, settings = setup(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    job = repository.create_job(
+        job_type=JobType.RUN_RECONCILIATION,
+        account_id="paper-main",
+        schedule_type=ScheduleType.INTERVAL,
+        interval_seconds=60,
+        next_run_at=now,
+    )
+    run_id = SchedulerService(repository).run_now(job.id, "stalled-renewal", now)
+    worker = WorkerService(repository, settings, worker_id="delayed")
+    assert worker.claim(now) == (run_id, 1)
+    with (
+        patch.object(worker, "claim", return_value=(run_id, 1)),
+        patch.object(worker, "executor") as executor,
+        patch("quantlab.automation.datetime") as clock,
+    ):
+        clock.now.side_effect = [now, now + timedelta(seconds=settings.worker_lease_timeout)]
+        with pytest.raises(LeaseLost):
+            worker.execute_one()
+        executor.assert_not_called()
