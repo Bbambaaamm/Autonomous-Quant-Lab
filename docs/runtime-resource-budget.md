@@ -58,3 +58,43 @@ Hard limity jsou poslední pojistka. Běžný steady-state je výrazně pod nimi
 - žádný OOM kill.
 
 #190 se nesmí uzavřít před skutečným 24h a 72h měřením.
+
+## Obnova po násilném ukončení workeru
+
+Vypršení lease ve stavu RUNNING nebo CLAIMED spotřebuje již zahájený pokus i při
+ukončení procesu před voláním `fail()`. Po dosažení `max_attempts` skončí běh
+v DEAD_LETTER s důvodem `LEASE_LOST_ATTEMPT_LIMIT`. Záznam pokusu, korelační
+ID a výsledek dosavadních účinků zůstávají k ověření. Před ručním opakováním
+ověřte účinky v databázi. Automatický převod na úspěch ani nový pokus se neprovádí.
+Při jednom výběru worker odbaví nejvýše osm vyčerpaných běhů. Zdravou práci
+může převzít při témže výběru. Limity CPU, paměti a recyklace se nemění.
+
+Po načtení úlohy worker před spuštěním znovu ověří v databázi vlastníka,
+fencing token, stav RUNNING a platnost lease. Neúspěšná obnova nezapíše ani
+informaci o aktivním běhu. Pokud příprava spuštění překročí platnost obnoveného
+oprávnění, původní worker úlohu nespustí. Při ztrátě spojení během už spuštěné
+práce je nadále nutné ověřit případné účinky před ručním opakováním.
+
+Příprava PAPER používá ze snapshotu jen potřebné sloupce. Shodné identifikátory
+pozorování serializuje jednou. Záměry ukládá průběžně v jediné transakci, při
+konfliktu se vrací celá dávka. Kontrola při čtení načítá důkazy po jednom a do
+dalšího kroku předává jen ověřená pole. Počet polí pro provedení roste s počtem
+záměrů. Úplný obsah důkazů a kontroly integrity zůstávají zachovány.
+
+Kontrolní měření na SQLite při zavřeném trhu použilo 128 záměrů po 4 096 ID
+(34 MiB JSON). Při čtení a ověření kleslo maximum alokací měřené tracemalloc
+z 35,244 na 1,298 MiB proti 57e9161. Měření nezahrnuje zápis, nativní paměť
+ani RSS kontejneru. Po nasazení je nutné zkontrolovat konkrétní typ úlohy,
+počet pokusů, stav fronty, RSS a přírůstek oom_kill podle #190.
+
+Pro každou cenovou řadu se kauzální ceny počítají jednou při původním časovém
+řezu. Při pomalé přípravě PAPER se čas znovu kontroluje před zápisem, před
+potvrzením transakce i před plánováním běhu. Překročení času při zápisu vrací
+celou dávku zpět. Pokud samotné potvrzení doběhne pozdě, příprava nesmí zařadit
+běh. Před opakováním je nutné ověřit již uložené záznamy. Při otevření se ID
+instrumentu bere z příslušného ověřeného záměru. Do kontrolního měření zahrňte
+i portfolio s třetím titulem drženým pouze pro ocenění.
+
+Provozní kontrola má sledovat velikost tabulky preopen_execution_intents včetně
+indexů a TOAST. Postupné čtení omezuje špičku RAM, ale délka uchování a objem
+evidence v PostgreSQL se tím nemění. Žádné záznamy se automaticky nemažou.
